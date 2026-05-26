@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>آمين — منصة الدعاء الجماعي</title>
+
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getFirestore, collection, addDoc, onSnapshot, query, orderBy, updateDoc, doc, increment, limit, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+  const firebaseConfig = {
+    apiKey: "AIzaSyDFHurXlGFBqhS561J1ikJvbxsKLUlKNno",
+    authDomain: "ameen-5ccf3.firebaseapp.com",
+    projectId: "ameen-5ccf3",
+    storageBucket: "ameen-5ccf3.firebasestorage.app",
+    messagingSenderId: "938325359456",
+    appId: "1:938325359456:web:f72afa453c62b2a1b6bc05",
+    measurementId: "G-KZFBM0CPZP"
+  };
+
+  // تهيئة السيرفر مرة واحدة وبشكل نظيف لإنهاء الـ Syntax Error
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+
+  const CATS   = ['الكل','أمة','نفس','رزق','صحة','علم','عام'];
+  const ameened = new Set(JSON.parse(localStorage.getItem('ameened')||'[]'));
+  let activeFilter = 'الكل';
+  let sortBy = 'new';
+  let isAnon = false;
+  let allDuas = [];
+
+  function toAr(n){ return Number(n).toLocaleString('ar-EG'); }
+  
+  function timeStr(ts){
+    if(!ts) return 'الآن';
+    let ms = 0;
+    if(typeof ts.toMillis === 'function') ms = ts.toMillis();
+    else if(typeof ts.getTime === 'function') ms = ts.getTime();
+    else if(typeof ts === 'number') ms = ts;
+    else return 'الآن';
+
+    const mins = Math.floor((Date.now() - ms) / 60000);
+    if(mins < 1)  return 'الآن';
+    if(mins < 60) return `منذ ${toAr(mins)} دقيقة`;
+    const h = Math.floor(mins/60);
+    if(h < 24)    return `منذ ${toAr(h)} ساعة`;
+    return `منذ ${toAr(Math.floor(h/24))} يوم`;
+  }
+
+  function saveAmeened(){ localStorage.setItem('ameened', JSON.stringify([...ameened])); }
+
+  function renderFeed(){
+    const totalAmeen = allDuas.reduce((s,d) => s + (d.ameen||0), 0);
+    const stAmeen = document.getElementById('st-ameen');
+    const stDuas = document.getElementById('st-duas');
+    if(stAmeen) stAmeen.textContent = toAr(totalAmeen);
+    if(stDuas) stDuas.textContent  = toAr(allDuas.length);
+
+    let list = [...allDuas];
+    if(activeFilter !== 'الكل') list = list.filter(d => d.cat === activeFilter);
+    
+    if(sortBy === 'top') {
+      list.sort((a,b) => (b.ameen||0) - (a.ameen||0));
+    } else {
+      list.sort((a,b) => {
+        const tA = a.createdAt?.toMillis ? a.createdAt.toMillis() : Date.now();
+        const tB = b.createdAt?.toMillis ? b.createdAt.toMillis() : Date.now();
+        return tB - tA;
+      });
+    }
+
+    const feed = document.getElementById('feed');
+    if(!feed) return;
+
+    if(!list.length){
+      feed.innerHTML = `<div class="empty"><svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/></svg><p>لا توجد أدعية في هذا القسم بعد</p></div>`;
+      return;
+    }
+
+    feed.innerHTML = list.map(d => `
+      <div class="card" id="card-${d.id}">
+        <div class="card-top">
+          <div class="author-row">
+            <div class="av av-${d.color}">${d.initials}</div>
+            <div>
+              <div class="author-name">${d.author}</div>
+              <div class="author-time">${timeStr(d.createdAt)}</div>
+            </div>
+          </div>
+          <span class="pill pill-${d.cat}">${d.cat}</span>
+        </div>
+        <div class="dua-text">${d.text}</div>
+        <div class="card-actions">
+          <button class="ameen-btn ${ameened.has(d.id)?'active':''}" onclick="window.toggleAmeen('${d.id}')">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="${ameened.has(d.id)?'currentColor':'none'}" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
+            آمين
+            <span id="ac-${d.id}">${toAr(d.ameen||0)}</span>
+          </button>
+          <button class="share-btn" onclick="window.shareDua('${d.id}','${d.text.replace(/'/g,"\\'")}')">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
+            شارك
+          </button>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function subscribeFirestore(){
+  // جلب الكولكشن مباشرة بدون orderBy لمنع أي تعليق أو طلب فهرس (Index)
+  const q = collection(db, 'duas');
+  
+  onSnapshot(q, snap => {
+    allDuas = snap.docs.map(d => {
+      const data = d.data();
+      let createdAt = data.createdAt;
+      
+      // تحويل التاريخ بأي شكل كان (سواء Timestamp أو النص القديم) عشان الكود ما يقفش
+      if (createdAt && typeof createdAt.toDate === 'function') {
+        createdAt = { toMillis: () => data.createdAt.toMillis() };
+      } else if (createdAt && createdAt.seconds) {
+        createdAt = { toMillis: () => createdAt.seconds * 1000 };
+      } else {
+        createdAt = { toMillis: () => Date.now() }; // حماية لو الحقل نص أو ناقص
+      }
+      
+      return { id: d.id, ...data, createdAt };
+    });
+    
+    renderFeed();
+  }, err => {
+    console.error("Firebase Error:", err);
+    const feed = document.getElementById('feed');
+    if(feed) feed.innerHTML = `<div class="empty"><p>تعذّر الاتصال — ${err.message}</p></div>`;
+  });
+}
+
+  window.postDua = async function(){
+    const text = document.getElementById('dua-input').value.trim();
+    if(!text || text.length < 3) return;
+    
+    const cat = document.getElementById('cat-sel').value;
+    const colors = ['teal','purple','amber','coral','blue','pink'];
+    const color  = colors[Math.floor(Math.random()*colors.length)];
+    const author = isAnon ? 'مجهول' : 'أنت';
+    const initials = isAnon ? '؟' : 'أن';
+
+    const postBtn = document.getElementById('post-btn');
+    if(postBtn) postBtn.disabled = true;
+    try {
+      await addDoc(collection(db,'duas'), { 
+        text, 
+        cat, 
+        author, 
+        initials, 
+        color, 
+        ameen: 0, 
+       createdAt: serverTimestamp() 
+      });
+      document.getElementById('dua-input').value = '';
+      document.getElementById('char-left').textContent = toAr(280);
+      showNotif('نُشر دعاؤك — جزاك الله خيرًا');
+      window.filterCat('الكل');
+    } catch(e) {
+      console.error(e);
+      showNotif('حدث خطأ أثناء النشر — تحقق من القواعد Rules');
+    }
+    if(postBtn) postBtn.disabled = false;
+  };
+
+  window.toggleAmeen = async function(id){
+    const btn = document.querySelector(`#card-${id} .ameen-btn`);
+    if(!btn) return;
+    const counter = document.getElementById(`ac-${id}`);
+    
+    let target = allDuas.find(d => d.id === id);
+    if(!target) return;
+
+    if(ameened.has(id)){
+      ameened.delete(id);
+      btn.classList.remove('active');
+      btn.querySelector('svg').setAttribute('fill','none');
+      target.ameen = Math.max(0, (target.ameen || 0) - 1);
+      if(counter) counter.textContent = toAr(target.ameen);
+      await updateDoc(doc(db,'duas',id), { ameen: increment(-1) });
+    } else {
+      ameened.add(id);
+      btn.classList.add('active');
+      btn.querySelector('svg').setAttribute('fill','currentColor');
+      target.ameen = (target.ameen || 0) + 1;
+      if(counter) counter.textContent = toAr(target.ameen);
+      await updateDoc(doc(db,'duas',id), { ameen: increment(1) });
+    }
+    saveAmeened();
+    const totalAmeen = allDuas.reduce((s,d) => s + (d.ameen||0), 0);
+    const stAmeen = document.getElementById('st-ameen');
+    if(stAmeen) stAmeen.textContent = toAr(totalAmeen);
+  };
+
+  window.shareDua = function(id, text){
+    const msg = `${text}\n\n🤲 آمّن معنا على منصة آمين`;
+    if(navigator.share){ 
+      navigator.share({ title:'آمين', text: msg }).catch(console.error); 
+    } else { 
+      navigator.clipboard.writeText(msg).then(()=> showNotif('تم نسخ الدعاء')); 
+    }
+  };
+
+  window.filterCat = function(cat){
+    activeFilter = cat;
+    document.querySelectorAll('.cat').forEach(b => b.classList.toggle('active', b.dataset.cat === cat));
+    renderFeed();
+  };
+
+  window.toggleSort = function(){
+    sortBy = sortBy === 'new' ? 'top' : 'new';
+    document.getElementById('sort-label').textContent = sortBy === 'new' ? 'الأحدث' : 'الأكثر تأمينًا';
+    renderFeed();
+  };
+
+  window.toggleAnon = function(){
+    isAnon = !isAnon;
+    document.getElementById('anon-btn').classList.toggle('on', isAnon);
+    document.querySelector('.compose .user-av').textContent = isAnon ? '؟' : 'أن';
+  };
+
+  window.onDuaInput = function(){
+    const v = document.getElementById('dua-input').value;
+    document.getElementById('char-left').textContent = toAr(280 - v.length);
+    document.getElementById('post-btn').disabled = v.trim().length < 3;
+  };
+
+  function showNotif(msg){
+    const n = document.getElementById('notif');
+    const nt = document.getElementById('notif-text');
+    if(nt) nt.textContent = msg;
+    if(n) {
+      n.classList.add('show');
+      setTimeout(() => n.classList.remove('show'), 3000);
+    }
+  }
+
+  window.addEventListener('DOMContentLoaded', () => {
+    const catsBar = document.getElementById('cats-bar');
+    if(catsBar) {
+      catsBar.innerHTML = '';
+      CATS.forEach(c => {
+        const b = document.createElement('button');
+        b.className = 'cat' + (c==='الكل'?' active':'');
+        b.dataset.cat = c;
+        b.textContent = c;
+        b.onclick = () => window.filterCat(c);
+        catsBar.appendChild(b);
+      });
+    }
+    subscribeFirestore();
+  });
+</script>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Noto+Naskh+Arabic:wght@400;500;700&family=Cairo:wght@400;500;600&display=swap');
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --bg:       #F7F5F0;
+    --surface:  #FFFFFF;
+    --border:   rgba(0,0,0,0.08);
+    --border2:  rgba(0,0,0,0.15);
+    --text:     #1A1A1A;
+    --muted:    #6B6860;
+    --hint:     #A09D96;
+    --purple:   #534AB7;
+    --purple-l: #EEEDFE;
+    --purple-t: #3C3489;
+    --teal:     #1D9E75;
+    --teal-l:   #E1F5EE;
+    --teal-t:   #085041;
+    --radius:   12px;
+    --radius-s: 8px;
+    --radius-pill: 99px;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:       #111110;
+      --surface:  #1C1C1A;
+      --border:   rgba(255,255,255,0.08);
+      --border2:  rgba(255,255,255,0.15);
+      --text:     #F0EDE8;
+      --muted:    #9A9790;
+      --hint:     #6A6760;
+      --purple-l: #2A2760;
+      --purple-t: #AFA9EC;
+      --teal-l:   #0A3D2A;
+      --teal-t:   #5DCAA5;
+    }
+  }
+
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: 'Cairo', sans-serif;
+    direction: rtl;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    font-size: 15px;
+    line-height: 1.6;
+  }
+
+  .app { max-width: 640px; margin: 0 auto; padding: 0 16px 80px; }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 20px 0 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 20px;
+    position: sticky;
+    top: 0;
+    background: var(--bg);
+    z-index: 10;
+  }
+  .logo {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 20px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .logo-mark {
+    width: 34px; height: 34px;
+    border-radius: var(--radius-s);
+    background: var(--purple-l);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .logo-mark svg { width: 18px; height: 18px; stroke: var(--purple); fill: none; stroke-width: 1.8; }
+  .live { width: 7px; height: 7px; border-radius: 50%; background: var(--teal); animation: pulse 2s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1}50%{opacity:.35} }
+
+  .top-stats { display: flex; gap: 20px; }
+  .tstat { text-align: center; }
+  .tstat-num { font-size: 16px; font-weight: 600; color: var(--text); }
+  .tstat-lbl { font-size: 11px; color: var(--hint); }
+
+  .notif {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    background: var(--teal-l);
+    color: var(--teal-t);
+    border: 1px solid rgba(29,158,117,.25);
+    border-radius: var(--radius-s);
+    padding: 10px 14px;
+    font-size: 13px;
+    margin-bottom: 14px;
+    animation: slideIn .2s ease;
+  }
+  .notif.show { display: flex; }
+  @keyframes slideIn { from{transform:translateY(-6px);opacity:0}to{transform:none;opacity:1} }
+
+  .compose {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  .compose-row { display: flex; gap: 10px; align-items: flex-start; }
+  .user-av {
+    width: 34px; height: 34px; border-radius: 50%;
+    background: var(--teal-l); color: var(--teal-t);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 600; flex-shrink: 0; margin-top: 2px;
+  }
+  .compose textarea {
+    flex: 1;
+    border: none; background: transparent;
+    font-family: 'Noto Naskh Arabic', serif;
+    font-size: 16px; color: var(--text);
+    resize: none; outline: none;
+    min-height: 64px; line-height: 1.8;
+  }
+  .compose textarea::placeholder { color: var(--hint); }
+  .compose-foot {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-top: 12px; padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .foot-opts { display: flex; gap: 8px; align-items: center; }
+  .anon-btn, .cat-sel {
+    font-family: 'Cairo', sans-serif;
+    font-size: 12px; color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    padding: 4px 12px; background: transparent; cursor: pointer;
+    display: flex; align-items: center; gap: 5px;
+    transition: all .15s;
+  }
+  .anon-btn:hover, .cat-sel:hover { border-color: var(--border2); }
+  .anon-btn.on { background: var(--purple-l); color: var(--purple-t); border-color: rgba(83,74,183,.3); }
+  .cat-sel { outline: none; appearance: none; -webkit-appearance: none; padding-left: 16px; }
+  .foot-right { display: flex; align-items: center; gap: 10px; }
+  .char-left { font-size: 12px; color: var(--hint); }
+  .post-btn {
+    background: var(--purple);
+    color: #fff;
+    border: none; border-radius: var(--radius-s);
+    padding: 8px 20px; font-size: 13px; font-weight: 600;
+    font-family: 'Cairo', sans-serif;
+    cursor: pointer; transition: opacity .15s;
+  }
+  .post-btn:hover { opacity: .85; }
+  .post-btn:disabled { opacity: .35; cursor: not-allowed; }
+
+  .trending {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 16px;
+    margin-bottom: 16px;
+  }
+  .trending-title {
+    font-size: 12px; font-weight: 600; color: var(--hint);
+    margin-bottom: 10px; letter-spacing: .04em;
+    display: flex; align-items: center; gap: 5px;
+  }
+  .trending-title svg { width: 13px; height: 13px; stroke: var(--hint); fill: none; stroke-width: 2; }
+  .trend-tags { display: flex; gap: 6px; flex-wrap: wrap; }
+  .trend-tag {
+    font-size: 12px; border: 1px solid var(--border);
+    border-radius: var(--radius-pill); padding: 3px 12px;
+    background: var(--bg); color: var(--muted); cursor: pointer;
+    transition: all .15s; font-family: 'Cairo', sans-serif;
+  }
+  .trend-tag:hover { border-color: var(--purple); color: var(--purple); }
+
+  .cats { display: flex; gap: 6px; margin-bottom: 16px; overflow-x: auto; padding-bottom: 2px; }
+  .cats::-webkit-scrollbar { display: none; }
+  .cat {
+    border: 1px solid var(--border); border-radius: var(--radius-pill);
+    padding: 5px 16px; font-size: 13px; cursor: pointer;
+    white-space: nowrap; background: transparent; color: var(--muted);
+    font-family: 'Cairo', sans-serif; transition: all .15s; flex-shrink: 0;
+  }
+  .cat:hover { border-color: var(--border2); color: var(--text); }
+  .cat.active { background: var(--purple-l); color: var(--purple-t); border-color: rgba(83,74,183,.35); font-weight: 600; }
+
+  .sec-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .sec-title { font-size: 12px; font-weight: 600; color: var(--hint); letter-spacing: .04em; }
+  .sort-btn {
+    display: flex; align-items: center; gap: 4px;
+    font-size: 12px; color: var(--hint);
+    background: transparent; border: none; cursor: pointer;
+    font-family: 'Cairo', sans-serif; transition: color .15s;
+  }
+  .sort-btn:hover { color: var(--text); }
+  .sort-btn svg { width: 13px; height: 13px; stroke: currentColor; fill: none; stroke-width: 2; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    margin-bottom: 10px;
+    transition: border-color .2s;
+  }
+  .card:hover { border-color: var(--border2); }
+
+  .card-top { display: flex; align-items: flex-start; justify-content: space-between; margin-bottom: 10px; }
+  .author-row { display: flex; align-items: center; gap: 8px; }
+  .av {
+    width: 32px; height: 32px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 600; flex-shrink: 0;
+  }
+  .av-teal   { background: var(--teal-l); color: var(--teal-t); }
+  .av-purple { background: var(--purple-l); color: var(--purple-t); }
+  .av-amber  { background: #FAEEDA; color: #633806; }
+  .av-coral  { background: #FAECE7; color: #712B13; }
+  .av-blue   { background: #E6F1FB; color: #0C447C; }
+  .av-pink   { background: #FBEAF0; color: #72243E; }
+
+  @media (prefers-color-scheme: dark) {
+    .av-amber  { background: #3D2A06; color: #FAC775; }
+    .av-coral  { background: #3D1A0A; color: #F0997B; }
+    .av-blue   { background: #0A2040; color: #85B7EB; }
+    .av-pink   { background: #30101E; color: #ED93B1; }
+  }
+
+  .author-name { font-size: 13px; font-weight: 600; color: var(--text); line-height: 1.2; }
+  .author-time { font-size: 11px; color: var(--hint); }
+
+  .pill {
+    font-size: 11px; border-radius: var(--radius-pill);
+    padding: 2px 10px; font-weight: 600; white-space: nowrap;
+  }
+  .pill-نفس  { background: var(--purple-l); color: var(--purple-t); }
+  .pill-أمة  { background: var(--teal-l);   color: var(--teal-t);   }
+  .pill-رزق  { background: #FAEEDA; color: #633806; }
+  .pill-صحة  { background: var(--teal-l);   color: var(--teal-t);   }
+  .pill-علم  { background: #E6F1FB; color: #0C447C; }
+  .pill-عام  { background: #F1EFE8; color: #444441; }
+
+  @media (prefers-color-scheme: dark) {
+    .pill-رزق { background: #3D2A06; color: #FAC775; }
+    .pill-علم  { background: #0A2040; color: #85B7EB; }
+    .pill-عام  { background: #2A2A28; color: #9A9790; }
+  }
+
+  .dua-text {
+    font-family: 'Noto Naskh Arabic', serif;
+    font-size: 17px; line-height: 1.9;
+    color: var(--text); margin-bottom: 12px;
+  }
+
+  .card-actions { display: flex; align-items: center; gap: 8px; }
+  .ameen-btn {
+    display: flex; align-items: center; gap: 6px;
+    border: 1px solid var(--border); border-radius: var(--radius-pill);
+    padding: 6px 14px; cursor: pointer; font-size: 13px;
+    background: transparent; color: var(--muted);
+    font-family: 'Cairo', sans-serif; transition: all .2s;
+  }
+  .ameen-btn:hover { border-color: var(--teal); color: var(--teal); background: var(--teal-l); }
+  .ameen-btn.active { background: var(--teal-l); color: var(--teal-t); border-color: rgba(29,158,117,.4); font-weight: 600; }
+  .share-btn {
+    display: flex; align-items: center; gap: 4px;
+    border: none; background: transparent;
+    font-size: 12px; color: var(--hint); cursor: pointer;
+    padding: 6px 8px; border-radius: var(--radius-s);
+    font-family: 'Cairo', sans-serif; transition: color .15s;
+  }
+  .share-btn:hover { color: var(--muted); background: var(--bg); }
+
+  .empty { text-align: center; padding: 3rem 1rem; color: var(--hint); }
+  .empty svg { width: 32px; height: 32px; stroke: var(--hint); fill: none; stroke-width: 1.5; margin-bottom: 8px; }
+  .empty p { font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <div class="topbar">
+    <div class="logo">
+      <div class="logo-mark">
+        <svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/></svg>
+      </div>
+      آمين
+      <div class="live" title="مباشر"></div>
+    </div>
+    <div class="top-stats">
+      <div class="tstat"><div class="tstat-num" id="st-duas">—</div><div class="tstat-lbl">دعاء</div></div>
+      <div class="tstat"><div class="tstat-num" id="st-ameen">—</div><div class="tstat-lbl">آمين</div></div>
+    </div>
+  </div>
+
+  <div class="notif" id="notif">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
+    <span id="notif-text"></span>
+  </div>
+
+  <div class="compose">
+    <div class="compose-row">
+      <div class="user-av">أن</div>
+      <textarea id="dua-input" placeholder="اللهم..." maxlength="280" oninput="onDuaInput()"></textarea>
+    </div>
+    <div class="compose-foot">
+      <div class="foot-opts">
+        <button class="anon-btn" id="anon-btn" onclick="toggleAnon()">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+          مجهول
+        </button>
+        <select class="cat-sel" id="cat-sel">
+          <option value="عام">عام</option>
+          <option value="أمة">أمة</option>
+          <option value="نفس">نفس</option>
+          <option value="رزق">رزق</option>
+          <option value="صحة">صحة</option>
+          <option value="علم">علم</option>
+        </select>
+      </div>
+      <div class="foot-right">
+        <span class="char-left" id="char-left">٢٨٠</span>
+        <button class="post-btn" id="post-btn" onclick="postDua()" disabled>نشر</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="trending">
+    <div class="trending-title">
+      <svg viewBox="0 0 24 24"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>
+      الأكثر تأمينًا اليوم
+    </div>
+    <div class="trend-tags">
+      <span class="trend-tag" onclick="window.filterCat('أمة')">دعاء الأمة</span>
+      <span class="trend-tag" onclick="window.filterCat('صحة')">الشفاء</span>
+      <span class="trend-tag" onclick="window.filterCat('علم')">الاختبارات</span>
+      <span class="trend-tag" onclick="window.filterCat('رزق')">الرزق</span>
+      <span class="trend-tag" onclick="window.filterCat('نفس')">الثبات</span>
+    </div>
+  </div>
+
+  <div class="cats" id="cats-bar"></div>
+
+  <div class="sec-head">
+    <span class="sec-title">الأدعية</span>
+    <button class="sort-btn" onclick="toggleSort()">
+      <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
+      <span id="sort-label">الأحدث</span>
+    </button>
+  </div>
+
+  <div id="feed">
+    <div class="empty">
+      <svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/></svg>
+      <p>جاري التحميل...</p>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>
